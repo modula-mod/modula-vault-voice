@@ -39,3 +39,10 @@ describe('Vault Voice Standard 2.1 manifest', () => {
     expect(manifest.permissions.map((item: {id: string}) => item.id)).not.toContain('notes.delete')
   })
 })
+
+describe('empty recordings', () => {
+  it('refuses to send an empty recording to any provider', async () => {
+    const empty = {...recording, bytes: new Blob([])}
+    await expect(new VaultVoiceService(capture).transcribe(empty)).rejects.toMatchObject({code: 'INVALID_STATE'})
+  })
+})
