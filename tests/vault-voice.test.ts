@@ -52,9 +52,17 @@ describe('BrowserMediaRecorderAdapter microphone lifecycle', () => {
   class FakeMediaRecorder {
     state = 'inactive'
     mimeType = 'audio/webm'
+    private listeners = new Map<string, Array<(event: {data: Blob}) => void>>()
     constructor() { recorders.push(this) }
-    addEventListener() {}
+    addEventListener(type: string, listener: (event: {data: Blob}) => void) {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+    }
+    emit(type: string, event: {data: Blob} = {data: new Blob([])}) {
+      for (const listener of this.listeners.get(type) ?? []) listener(event)
+    }
     start() { this.state = 'recording' }
+    // Like the real MediaRecorder: inactive immediately, the stop (or
+    // error) event only when the test delivers it.
     stop() { this.state = 'inactive' }
   }
   function fakeStream() {
@@ -106,6 +114,82 @@ describe('BrowserMediaRecorderAdapter microphone lifecycle', () => {
     await adapter.start()
     expect(calls).toBe(2)
     expect(recorders).toHaveLength(1)
+    adapter.cancel()
+  })
+
+  it('an unawaited stop cannot kill a subsequent recording', async () => {
+    const streams = [fakeStream(), fakeStream()]
+    let calls = 0
+    install(async () => streams[calls++])
+    const adapter = new BrowserMediaRecorderAdapter()
+    await adapter.start()
+    const stopping = adapter.stop('note-1')
+    // The old recorder is already inactive but its stop event has not
+    // arrived: a start here used to install a new stream that the old
+    // stop then cleared and released.
+    await expect(adapter.start()).rejects.toMatchObject({code: 'INVALID_STATE'})
+    expect(calls).toBe(1)
+    recorders[0].emit('dataavailable', {data: new Blob(['audio'])})
+    recorders[0].emit('stop')
+    const saved = await stopping
+    expect(saved.bytes.size).toBe(5)
+    expect(streams[0].track.stopped).toBe(true)
+    await adapter.start()
+    expect(calls).toBe(2)
+    expect(recorders).toHaveLength(2)
+    expect(recorders[1].state).toBe('recording')
+    expect(streams[1].track.stopped).toBe(false)
+    adapter.cancel()
+    expect(streams[1].track.stopped).toBe(true)
+  })
+
+  it('a concurrent second stop is refused while the first is in flight', async () => {
+    const stream = fakeStream()
+    install(async () => stream)
+    const adapter = new BrowserMediaRecorderAdapter()
+    await adapter.start()
+    const first = adapter.stop('note-1')
+    await expect(adapter.stop('note-1')).rejects.toMatchObject({code: 'INVALID_STATE'})
+    recorders[0].emit('stop')
+    await expect(first).resolves.toMatchObject({noteId: 'note-1'})
+    expect(stream.track.stopped).toBe(true)
+  })
+
+  it('a stop error releases the microphone and does not wedge later starts', async () => {
+    const streams = [fakeStream(), fakeStream()]
+    let calls = 0
+    install(async () => streams[calls++])
+    const adapter = new BrowserMediaRecorderAdapter()
+    await adapter.start()
+    const stopping = adapter.stop('note-1')
+    const assertion = expect(stopping).rejects.toMatchObject({code: 'CAPTURE_FAILED'})
+    recorders[0].emit('error')
+    await assertion
+    expect(streams[0].track.stopped).toBe(true)
+    await adapter.start()
+    expect(recorders).toHaveLength(2)
+    expect(streams[1].track.stopped).toBe(false)
+    adapter.cancel()
+  })
+
+  it('cancel during a stopping recording discards it and frees the next start', async () => {
+    const streams = [fakeStream(), fakeStream()]
+    let calls = 0
+    install(async () => streams[calls++])
+    const adapter = new BrowserMediaRecorderAdapter()
+    await adapter.start()
+    const stopping = adapter.stop('note-1')
+    adapter.cancel()
+    expect(streams[0].track.stopped).toBe(true)
+    // Still stopping until the old event lands: no overlapping start.
+    await expect(adapter.start()).rejects.toMatchObject({code: 'INVALID_STATE'})
+    const assertion = expect(stopping).rejects.toMatchObject({code: 'INVALID_STATE'})
+    recorders[0].emit('stop')
+    await assertion
+    await adapter.start()
+    expect(calls).toBe(2)
+    expect(recorders[1].state).toBe('recording')
+    expect(streams[1].track.stopped).toBe(false)
     adapter.cancel()
   })
 })

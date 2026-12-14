@@ -40,6 +40,7 @@ export class BrowserMediaRecorderAdapter implements MediaCaptureAdapter {
   private chunks: Blob[] = []
   private startedAt = 0
   private starting = false
+  private stopping = false
   private startGeneration = 0
 
   isSupported() {
@@ -53,7 +54,13 @@ export class BrowserMediaRecorderAdapter implements MediaCaptureAdapter {
     // synchronously, before getUserMedia yields: checking the recorder
     // alone lets two concurrent starts both pass, because neither has
     // a recorder yet while the permission request is in flight.
-    if (this.starting || (this.recorder && this.recorder.state !== 'inactive')) throw new VaultVoiceError('INVALID_STATE', 'A recording is already active')
+    // The same applies while a stop is in flight: recorder.stop()
+    // makes the old recorder inactive immediately, but its stop event
+    // arrives later, so without the stopping guard a start in that
+    // window would install a new stream that the old stop then clears
+    // and releases. Overlapping transitions are refused, not queued,
+    // matching the concurrent-start contract above.
+    if (this.starting || this.stopping || (this.recorder && this.recorder.state !== 'inactive')) throw new VaultVoiceError('INVALID_STATE', 'A recording is already active')
     // An inactive recorder can still hold a live stream (for example
     // after a capture error); release it rather than overwriting it.
     this.releaseMicrophone()
@@ -69,10 +76,13 @@ export class BrowserMediaRecorderAdapter implements MediaCaptureAdapter {
       }
       try {
         this.stream = stream
-        this.chunks = []
+        // Capture this recording's own chunk list: a late dataavailable
+        // from an old recorder must never land in a newer recording.
+        const chunks: Blob[] = []
+        this.chunks = chunks
         this.recorder = new MediaRecorder(stream)
         this.recorder.addEventListener('dataavailable', event => {
-          if (event.data.size) this.chunks.push(event.data)
+          if (event.data.size) chunks.push(event.data)
         })
         this.startedAt = Date.now()
         this.recorder.start()
@@ -100,25 +110,50 @@ export class BrowserMediaRecorderAdapter implements MediaCaptureAdapter {
   }
 
   async stop(noteId: string) {
+    // Claimed synchronously, before recorder.stop() yields to the
+    // asynchronous stop event: a concurrent stop, or a start while the
+    // event is still in flight, is refused instead of racing the old
+    // recording's teardown.
+    if (this.stopping) throw new VaultVoiceError('INVALID_STATE', 'A recording is already stopping')
     const recorder = this.recorder
     if (!recorder || recorder.state === 'inactive') throw new VaultVoiceError('INVALID_STATE', 'No recording is active')
+    this.stopping = true
+    const chunks = this.chunks
+    const startedAt = this.startedAt
+    const generation = this.startGeneration
     try {
-      await new Promise<void>((resolve, reject) => {
-        recorder.addEventListener('stop', () => resolve(), {once: true})
-        recorder.addEventListener('error', () => reject(new VaultVoiceError('CAPTURE_FAILED', 'Audio recording failed')), {once: true})
-        recorder.stop()
-      })
-    } catch (error) {
-      // The microphone must go off on failure too, not only on success.
-      this.chunks = []
-      this.releaseMicrophone()
-      throw error
+      try {
+        await new Promise<void>((resolve, reject) => {
+          recorder.addEventListener('stop', () => resolve(), {once: true})
+          recorder.addEventListener('error', () => reject(new VaultVoiceError('CAPTURE_FAILED', 'Audio recording failed')), {once: true})
+          recorder.stop()
+        })
+      } catch (error) {
+        // The microphone must go off on failure too, not only on success.
+        // Identity-checked so an old recorder can never release a newer
+        // recording's stream.
+        if (this.recorder === recorder) {
+          this.chunks = []
+          this.releaseMicrophone()
+        }
+        throw error
+      }
+      if (generation !== this.startGeneration) {
+        // cancel() ran while the stop event was in flight: it already
+        // discarded the recording and released the microphone, so this
+        // stop saves nothing and touches no current fields.
+        throw new VaultVoiceError('INVALID_STATE', 'Recording was cancelled')
+      }
+      const mimeType = recorder.mimeType || 'audio/webm'
+      const saved = {id: crypto.randomUUID(), noteId, mimeType, durationMs: Math.max(0, Date.now() - startedAt), bytes: new Blob(chunks, {type: mimeType}), createdAt: new Date().toISOString()}
+      if (this.recorder === recorder) {
+        this.chunks = []
+        this.releaseMicrophone()
+      }
+      return saved
+    } finally {
+      this.stopping = false
     }
-    const mimeType = recorder.mimeType || 'audio/webm'
-    const saved = {id: crypto.randomUUID(), noteId, mimeType, durationMs: Math.max(0, Date.now() - this.startedAt), bytes: new Blob(this.chunks, {type: mimeType}), createdAt: new Date().toISOString()}
-    this.chunks = []
-    this.releaseMicrophone()
-    return saved
   }
 }
 
