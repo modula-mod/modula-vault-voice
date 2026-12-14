@@ -39,6 +39,8 @@ export class BrowserMediaRecorderAdapter implements MediaCaptureAdapter {
   private stream?: MediaStream
   private chunks: Blob[] = []
   private startedAt = 0
+  private starting = false
+  private startGeneration = 0
 
   isSupported() {
     return typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia) && typeof MediaRecorder !== 'undefined'
@@ -47,26 +49,45 @@ export class BrowserMediaRecorderAdapter implements MediaCaptureAdapter {
   async start() {
     if (!this.isSupported()) throw new VaultVoiceError('CAPTURE_UNSUPPORTED', 'Audio capture is unavailable on this platform')
     // A second start used to overwrite this.stream, leaking the first
-    // microphone stream with no way to stop it.
-    if (this.recorder && this.recorder.state !== 'inactive') throw new VaultVoiceError('INVALID_STATE', 'A recording is already active')
-    const stream = await navigator.mediaDevices.getUserMedia({audio: true})
+    // microphone stream with no way to stop it. The guard is claimed
+    // synchronously, before getUserMedia yields: checking the recorder
+    // alone lets two concurrent starts both pass, because neither has
+    // a recorder yet while the permission request is in flight.
+    if (this.starting || (this.recorder && this.recorder.state !== 'inactive')) throw new VaultVoiceError('INVALID_STATE', 'A recording is already active')
+    // An inactive recorder can still hold a live stream (for example
+    // after a capture error); release it rather than overwriting it.
+    this.releaseMicrophone()
+    this.starting = true
+    const generation = this.startGeneration
     try {
-      this.stream = stream
-      this.chunks = []
-      this.recorder = new MediaRecorder(stream)
-      this.recorder.addEventListener('dataavailable', event => {
-        if (event.data.size) this.chunks.push(event.data)
-      })
-      this.startedAt = Date.now()
-      this.recorder.start()
-    } catch (error) {
-      this.releaseMicrophone()
-      throw error
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true})
+      if (generation !== this.startGeneration) {
+        // cancel() ran while permission was pending: the microphone
+        // the user already dismissed must not switch on now.
+        stream.getTracks().forEach(track => track.stop())
+        throw new VaultVoiceError('INVALID_STATE', 'Recording was cancelled')
+      }
+      try {
+        this.stream = stream
+        this.chunks = []
+        this.recorder = new MediaRecorder(stream)
+        this.recorder.addEventListener('dataavailable', event => {
+          if (event.data.size) this.chunks.push(event.data)
+        })
+        this.startedAt = Date.now()
+        this.recorder.start()
+      } catch (error) {
+        this.releaseMicrophone()
+        throw error
+      }
+    } finally {
+      this.starting = false
     }
   }
 
   /** Discard an active recording and always release the microphone. */
   cancel() {
+    this.startGeneration++
     try { if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop() } catch { /* already stopped */ }
     this.chunks = []
     this.releaseMicrophone()
