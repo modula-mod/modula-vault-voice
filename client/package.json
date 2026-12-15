@@ -1,0 +1,23 @@
+{
+  "name": "@modula/vault-voice-client",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Vault Voice React Native client: one platform-neutral tree for iOS, Android and web (react-native-web).",
+  "main": "src/index.tsx",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "react": "19.2.3",
+    "react-native": "0.87.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.87.1",
+    "react-native-web": "^0.21.0",
+    "typescript": "~5.9.3"
+  }
+}
